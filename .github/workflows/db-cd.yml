@@ -1,61 +1,23 @@
-name: "Database CD (Push to ECR)"
+# =============================================================================
+# DEPRECATED / ARQUIVADO:
+# Com a migração do banco de dados para Amazon RDS for MySQL 8.0, o repositório
+# ECR `lumina-database` foi removido da infraestrutura e o schema passou a ser
+# gerenciado automaticamente via Flyway no Back-end (V1 + V2).
+# O trigger automático `on.push` foi removido para evitar falhas de CI/CD.
+# O Dockerfile e lumina.sql permanecem apenas para uso local (docker-compose).
+# =============================================================================
+
+name: "Database CD (Archived - Migrated to Amazon RDS)"
 
 on:
-  push:
-    branches: [ "main", "develop" ]
-    paths:
-      - "lumina.sql"
-      - "Dockerfile"
   workflow_dispatch:
-    inputs:
-      aws_region:
-        description: "Região AWS"
-        required: false
-        default: "us-east-1"
-        type: string
-      aws_access_key_id:
-        description: "AWS Access Key ID (opcional; usa Organization Secrets por padrão)"
-        required: false
-        default: ""
-        type: string
-      aws_secret_access_key:
-        description: "AWS Secret Access Key (opcional; usa Organization Secrets por padrão)"
-        required: false
-        default: ""
-        type: string
-      aws_session_token:
-        description: "AWS Session Token (opcional; usa Organization Secrets por padrão)"
-        required: false
-        default: ""
-        type: string
 
 jobs:
-  deploy:
-    name: "Build Imagem MySQL e Push no ECR"
+  archived-notice:
+    name: "Aviso de Descontinuação do Push ECR (lumina-database)"
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout do Repositorio
-        uses: actions/checkout@v4
-
-      - name: Autenticar na AWS
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ inputs.aws_access_key_id || secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ inputs.aws_secret_access_key || secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ inputs.aws_session_token || secrets.AWS_SESSION_TOKEN }}
-          aws-region: ${{ inputs.aws_region || 'us-east-1' }}
-
-      - name: Autenticar no Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Build da Imagem Docker
+      - name: Informar Migração para Amazon RDS
         run: |
-          docker build -t ${{ steps.login-ecr.outputs.registry }}/lumina-database:latest .
-
-      - name: Push para o ECR
-        run: |
-          docker push ${{ steps.login-ecr.outputs.registry }}/lumina-database:latest
-
-      - name: Conclusão
-        run: echo "✅ Imagem do banco enviada ao ECR com sucesso!"
+          echo "ℹ️ O build/push da imagem ECR lumina-database foi descontinuado após a migração para Amazon RDS for MySQL 8.0."
+          echo "ℹ️ Para popular massa de dados no RDS via túnel SSH, execute o workflow 'Database Seed (RDS MySQL via SSH Tunnel)' (db-seed.yml)."
