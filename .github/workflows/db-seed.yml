@@ -1,30 +1,49 @@
-name: "Database CD (Seed & DDL Update)"
+name: "Database Seed (RDS MySQL via SSH Tunnel)"
 
 on:
   workflow_dispatch:
     inputs:
-      target_host:
-        description: "IP da EC2 Database (MySQL)"
+      rds_endpoint:
+        description: "Endpoint DNS do Amazon RDS (ex: lumina-db-prod.xxxx.us-east-1.rds.amazonaws.com)"
+        required: true
+        type: string
+      db_user:
+        description: "Usuário master do RDS MySQL"
+        required: true
+        default: "lumina_user"
+        type: string
+      db_name:
+        description: "Nome do banco de dados no RDS"
+        required: true
+        default: "Lumina"
+        type: string
+      jump_host:
+        description: "IP público do Jump Host (Bastion em prod ou EC2 backend em dev)"
         required: true
         type: string
       ssh_user:
-        description: "Usuario SSH da instancia"
+        description: "Usuário SSH do Jump Host"
         required: true
         default: "ubuntu"
         type: string
-      bastion_host:
-        description: "IP do Bastion Host (opcional, para saltar em ambiente prod privado)"
-        required: false
-        default: ""
+      seed_file:
+        description: "Arquivo SQL de seed a executar"
+        required: true
+        default: "seed_epidemiologico.sql"
         type: string
 
 jobs:
   seed:
-    name: "Executar lumina.sql na Instancia Database"
+    name: "Executar Seed Idempotente no Amazon RDS via Túnel SSH"
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout do Repositorio
+      - name: Checkout do Repositório
         uses: actions/checkout@v4
+
+      - name: Instalar MySQL Client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mysql-client
 
       - name: Configurar Chave SSH
         run: |
@@ -37,29 +56,61 @@ jobs:
             UserKnownHostsFile=/dev/null
           EOF
 
-      - name: Transferir e Executar lumina.sql
+      - name: Abrir Túnel SSH e Executar Seed no RDS (TLS Obrigatório)
         env:
-          TARGET: ${{ inputs.target_host }}
-          USER: ${{ inputs.ssh_user }}
-          BASTION: ${{ inputs.bastion_host }}
+          RDS_ENDPOINT: ${{ inputs.rds_endpoint }}
+          DB_USER: ${{ inputs.db_user }}
+          DB_NAME: ${{ inputs.db_name }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          JUMP_HOST: ${{ inputs.jump_host }}
+          SSH_USER: ${{ inputs.ssh_user }}
+          SEED_FILE: ${{ inputs.seed_file }}
         run: |
-          SSH_OPTS="-o StrictHostKeyChecking=no -i ~/.ssh/id_rsa"
-          SCP_OPTS="-o StrictHostKeyChecking=no -i ~/.ssh/id_rsa"
+          set -euo pipefail
 
-          if [ -n "$BASTION" ]; then
-            echo "Conectando atraves do Bastion Host ($BASTION)..."
-            SSH_OPTS="$SSH_OPTS -J ${USER}@${BASTION}"
-            SCP_OPTS="$SCP_OPTS -o ProxyJump=${USER}@${BASTION}"
+          if [ ! -f "${SEED_FILE}" ]; then
+            echo "❌ Arquivo de seed '${SEED_FILE}' não encontrado no repositório."
+            exit 1
           fi
 
-          echo "Enviando lumina.sql para a instancia $TARGET..."
-          scp $SCP_OPTS lumina.sql ${USER}@${TARGET}:/tmp/lumina.sql
+          if [ -z "${DB_PASSWORD}" ]; then
+            echo "❌ Secret DB_PASSWORD não configurada no repositório/organização."
+            exit 1
+          fi
 
-          echo "Executando carga de dados no MySQL..."
-          ssh $SSH_OPTS ${USER}@${TARGET} << 'EOSSH'
-            sudo mysql -u root < /tmp/lumina.sql
-            echo "Verificando se o schema Lumina e as tabelas foram criados:"
-            sudo mysql -u root -e "SHOW TABLES FROM Lumina;"
-          EOSSH
+          # Strip eventual ":3306" se o usuário colar o endpoint com porta
+          RDS_HOST="${RDS_ENDPOINT%%:*}"
 
-          echo "✅ Carga do banco concluída com sucesso!"
+          echo "Abrindo túnel SSH (127.0.0.1:3307 -> ${RDS_HOST}:3306) via ${SSH_USER}@${JUMP_HOST}..."
+          ssh -f -N -L 3307:${RDS_HOST}:3306 \
+            -i ~/.ssh/id_rsa \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o ExitOnForwardFailure=yes \
+            -o ServerAliveInterval=30 \
+            "${SSH_USER}@${JUMP_HOST}"
+
+          cleanup() {
+            pkill -f "3307:${RDS_HOST}:3306" || true
+          }
+          trap cleanup EXIT
+
+          echo "Executando ${SEED_FILE} em ${DB_NAME} com TLS obrigatório (--ssl-mode=REQUIRED)..."
+          MYSQL_PWD="${DB_PASSWORD}" mysql \
+            --host=127.0.0.1 \
+            --port=3307 \
+            --user="${DB_USER}" \
+            --ssl-mode=REQUIRED \
+            --default-character-set=utf8mb4 \
+            "${DB_NAME}" < "${SEED_FILE}"
+
+          echo "Validando tabelas e contagem de pacientes carregados:"
+          MYSQL_PWD="${DB_PASSWORD}" mysql \
+            --host=127.0.0.1 \
+            --port=3307 \
+            --user="${DB_USER}" \
+            --ssl-mode=REQUIRED \
+            "${DB_NAME}" \
+            -e "SHOW TABLES; SELECT COUNT(*) AS total_clientes FROM cliente; SELECT COUNT(*) AS total_consultas FROM consulta;"
+
+          echo "✅ Carga idempotente no Amazon RDS concluída com sucesso!"
